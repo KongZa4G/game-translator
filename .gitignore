@@ -1,0 +1,11 @@
+# build output
+/target
+/dist
+
+# personal / generated at runtime
+region.txt
+popup.txt
+words.db
+words.db-*
+*.log
+/captures
