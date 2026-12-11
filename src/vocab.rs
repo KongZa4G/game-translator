@@ -32,6 +32,8 @@ pub struct Vocab {
     db: Connection,
     /// Words the user marked as known (never shown again).
     known: HashSet<String>,
+    /// Words the user asked for (Ctrl+N): shown even if they are in the common-word list.
+    learned: HashSet<String>,
     common: HashSet<&'static str>,
     agent: ureq::Agent,
 }
@@ -60,7 +62,12 @@ impl Vocab {
             // v2 -> v3 keeps the cache and view counts, it only adds the "known" flag.
             let _ = db.execute("ALTER TABLE words ADD COLUMN known INTEGER NOT NULL DEFAULT 0", []);
         }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS learned (word TEXT PRIMARY KEY);")?;
         db.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        let learned: HashSet<String> = {
+            let mut st = db.prepare("SELECT word FROM learned")?;
+            st.query_map([], |r| r.get::<_, String>(0))?.flatten().collect()
+        };
         let mut known = HashSet::new();
         {
             let mut st = db.prepare("SELECT word, display FROM words WHERE known = 1")?;
@@ -82,7 +89,7 @@ impl Vocab {
             .timeout_global(Some(Duration::from_secs(8)))
             .build()
             .into();
-        Ok(Self { db, known, common, agent })
+        Ok(Self { db, known, learned, common, agent })
     }
 
     /// Unique lowercase words that are not common English, in order of appearance.
@@ -108,6 +115,9 @@ impl Vocab {
     }
 
     fn is_common(&self, w: &str) -> bool {
+        if forms(w).iter().any(|f| self.learned.contains(f)) {
+            return false; // the user wants this one
+        }
         let known = |x: &str| forms(x).iter().any(|f| self.common.contains(f.as_str()));
         // "awayl" is "away" + a misread "!": common if the word minus that trailing l is.
         known(w) || trailing_l(w).is_some_and(|s| known(&s))
@@ -167,6 +177,46 @@ impl Vocab {
         if !display.is_empty() {
             self.known.insert(display.to_string());
         }
+    }
+
+    /// The user typed this word (Ctrl+N): from now on it is shown even if it is a common word, and
+    /// it is taken off the "known" list if it was on it.
+    pub fn learn(&mut self, word: &str) {
+        let fs = forms(word);
+        let _ = self.db.execute("INSERT OR IGNORE INTO learned (word) VALUES (?1)", params![word]);
+        self.learned.insert(word.to_string());
+        let hit = |k: &str| forms(k).iter().any(|f| fs.contains(f));
+        self.known.retain(|k| !hit(k));
+        let rows: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT word, display FROM words WHERE known = 1")
+            .and_then(|mut st| Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect()))
+            .unwrap_or_default();
+        for (k, d) in rows {
+            if hit(&k) || hit(&d) {
+                let _ = self.db.execute("UPDATE words SET known = 0 WHERE word = ?1", params![k]);
+            }
+        }
+    }
+
+    /// Translates a whole sentence to Thai (no caching).
+    pub fn translate_text(&self, text: &str) -> std::result::Result<String, String> {
+        let body = self
+            .agent
+            .get("https://translate.googleapis.com/translate_a/single")
+            .query("client", "gtx")
+            .query("sl", "en")
+            .query("tl", "th")
+            .query("dt", "t")
+            .query("q", text)
+            .call()
+            .map_err(|e| e.to_string())?
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let t = plain_text(&v);
+        if t.trim().is_empty() { Err("empty translation".into()) } else { Ok(t) }
     }
 
     /// Counts one view of the word (pressing again on the same line within 30 s doesn't count twice)

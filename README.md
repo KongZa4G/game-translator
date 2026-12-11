@@ -13,7 +13,10 @@ Run `dist\game-translator.exe` (no console window; look for the tray icon near t
 
 | Key | What it does |
 |---|---|
+| **Ctrl+Alt+G** | Turn game mode on/off (a popup confirms). The keys below only work while it is on, so other apps keep Ctrl+T |
 | **Ctrl+T** | Read the capture region and show the words |
+| **Ctrl+N** | A small box appears: type a word, Enter. The word is remembered as "not common" (and taken off the known list) and translated. Saved in `words.db` |
+| **Ctrl+X** | Drag a box around a sentence (orange, not saved). It is read and the whole sentence is translated into one card |
 | **Ctrl+Shift+T** | Drag a box around where the text appears (blue). Saved to `region.txt` |
 | **Ctrl+Alt+T** | Drag a box for where the popup shows (green). Saved to `popup.txt` |
 | Tray icon, right-click | Select region, set popup position, **Quit** |
@@ -26,8 +29,8 @@ cards slide down; when a card closes or fades, the cards below move up.
 - The eye icon is how many times you have seen that word.
 - Buttons need a visible mouse cursor. Cards never take keyboard focus from the game.
 - **When the area is full** the oldest card (bottom) is removed to make room. If one capture has
-  more words than fit, the last visible card shows **+N more** (make the area taller with
-  Ctrl+Alt+T). Cards never leave your area or the screen, and the top card always shows even if
+  more words than fit, a **+N more** card appears under them: click it to show the rest (it
+  replaces the current cards; closing it forgets them) Cards never leave your area or the screen, and the top card always shows even if
   the area is smaller than one card.
 - Cards that overlap the capture region are hidden for a moment while the screen is captured, so
   they can't cover the text being read.

@@ -31,6 +31,8 @@ const GAP: i32 = 8; // between stacked cards
 const HOLD_MS: u128 = 5_000; // fully bright
 const FADE_MS: u128 = 1_000; // then fades to DIM_ALPHA over this long
 const GONE_MS: u128 = 10_000; // then disappears
+const SLOW_HOLD_MS: u128 = 20_000; // sentence cards: longer, there is more to read
+const SLOW_GONE_MS: u128 = 40_000;
 const FULL_ALPHA: u8 = 238;
 const DIM_ALPHA: u8 = 85;
 const TICK_MS: u32 = 100;
@@ -48,19 +50,24 @@ const BTN_HOVER_BG: u32 = 0x0042_3a34;
 enum Body {
     Status(String),
     Word(Entry),
+    /// "+N more": the words of a batch that did not fit. Clicking it shows them.
+    More(usize),
+    /// A whole translated sentence (Ctrl+X).
+    Sentence { original: String, thai: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Btn {
     Close,
     Known,
+    More,
 }
 
 #[derive(Clone)]
 struct Card {
     hwnd: HWND,
     body: Body,
-    more: usize, // "+N more" footer when the area had no room for the rest of the batch
+    slow: bool, // sentence cards stay longer so there is time to read them
     width: i32,
     height: i32,
     close: RECT,
@@ -79,8 +86,9 @@ pub enum Action {
 
 #[derive(Default)]
 struct Manager {
-    cards: Vec<Card>, // top to bottom
+    cards: Vec<Card>, // top to bottom; a "+N more" card is always last
     actions: Vec<Action>,
+    pending: Vec<Entry>, // words that did not fit, shown when "+N more" is clicked
 }
 
 thread_local! {
@@ -160,7 +168,7 @@ unsafe fn measure(hdc: HDC, font: HFONT, text: &str, width: i32, wrap: bool, max
     }
 }
 
-unsafe fn layout(hdc: HDC, f: &Fonts, body: &Body, width: i32, more: usize) -> Laid {
+unsafe fn layout(hdc: HDC, f: &Fonts, body: &Body, width: i32) -> Laid {
     unsafe {
         let pad_x = s(14);
         let pad_y = s(11);
@@ -182,21 +190,48 @@ unsafe fn layout(hdc: HDC, f: &Fonts, body: &Body, width: i32, more: usize) -> L
         };
 
         match body {
-            Body::Status(t) => {
+            Body::Status(_) | Body::More(_) => {
+                let (t, color) = match body {
+                    Body::More(n) => (format!("+{n} more  \u{203a}  click to show"), ACCENT),
+                    Body::Status(t) => (t.clone(), GREY),
+                    _ => unreachable!(),
+                };
                 let tw = inner - csz - s(8);
-                let (_, th) = measure(hdc, f.thai, t, tw, true, 0);
+                let (_, th) = measure(hdc, f.thai, &t, tw, true, 0);
                 let row = th.max(csz);
                 let cy = y + row / 2;
                 items.push(Item::Text {
-                    text: t.clone(),
+                    text: t,
                     font: f.thai,
-                    color: GREY,
+                    color,
                     rect: RECT { left: pad_x, top: cy - th / 2, right: pad_x + tw, bottom: cy + th / 2 },
                     flags: flags(DT_WORDBREAK | DT_END_ELLIPSIS),
                 });
                 let close = RECT { left: width - pad_x - csz, top: cy - csz / 2, right: width - pad_x, bottom: cy + csz / 2 };
                 items.push(Item::Close { rect: close });
                 Laid { items, height: y + row + pad_y, close, known: RECT::default() }
+            }
+            Body::Sentence { original, thai } => {
+                let head = "Sentence";
+                let (_, head_h) = measure(hdc, f.word, head, inner, false, 0);
+                let row = head_h.max(csz);
+                let cy = y + row / 2;
+                let close = RECT { left: width - pad_x - csz, top: cy - csz / 2, right: width - pad_x, bottom: cy + csz / 2 };
+                items.push(Item::Text {
+                    text: head.to_string(),
+                    font: f.word,
+                    color: ACCENT,
+                    rect: RECT { left: pad_x, top: cy - head_h / 2, right: close.left - s(8), bottom: cy + head_h / 2 },
+                    flags: flags(DT_SINGLELINE | DT_END_ELLIPSIS),
+                });
+                items.push(Item::Close { rect: close });
+                y += row;
+                let (_, _, _, ah) = area_rect();
+                let cap = (ah - s(150)).max(s(90));
+                wrap_text(&mut items, &mut y, thai.clone(), f.thai, THAI, inner, cap);
+                y += s(4);
+                wrap_text(&mut items, &mut y, original.clone(), f.def, GREY, inner, s(15) * 3 + s(6));
+                Laid { items, height: y + pad_y, close, known: RECT::default() }
             }
             Body::Word(e) => {
                 let head = if e.pos.is_empty() { e.word.clone() } else { format!("{}  ({})", e.word, e.pos) };
@@ -235,7 +270,7 @@ unsafe fn layout(hdc: HDC, f: &Fonts, body: &Body, width: i32, more: usize) -> L
                     wrap_text(&mut items, &mut y, e.definition.clone(), f.def, GREY, inner, s(15) * 3 + s(6));
                 }
 
-                // Bottom row: [check  Mark as known]  ......  +N more
+                // Bottom row: [check  Mark as known]
                 y += s(7);
                 let bh = s(22);
                 let label = "Mark as known";
@@ -251,15 +286,6 @@ unsafe fn layout(hdc: HDC, f: &Fonts, body: &Body, width: i32, more: usize) -> L
                     rect: RECT { left: known.left + s(9) + icon + s(6), top: y, right: known.right, bottom: y + bh },
                     flags: flags(DT_SINGLELINE | DT_VCENTER),
                 });
-                if more > 0 {
-                    items.push(Item::Text {
-                        text: format!("+{more} more"),
-                        font: f.btn,
-                        color: ACCENT,
-                        rect: RECT { left: known.right + s(8), top: y, right: pad_x + inner, bottom: y + bh },
-                        flags: DT_RIGHT | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER,
-                    });
-                }
                 y += bh;
                 Laid { items, height: y + pad_y, close, known }
             }
@@ -318,11 +344,11 @@ unsafe fn paint(hwnd: HWND) {
         if let Some(card) = card {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            fill(hdc, rc, BG);
+            fill(hdc, rc, if card.hover == Some(Btn::More) { BTN_HOVER_BG } else { BG });
             fill(hdc, RECT { left: 0, top: 0, right: s(4).max(3), bottom: rc.bottom }, ACCENT);
 
             let fonts = Fonts::new();
-            let laid = layout(hdc, &fonts, &card.body, card.width, card.more);
+            let laid = layout(hdc, &fonts, &card.body, card.width);
             SetBkMode(hdc, TRANSPARENT);
             for it in laid.items {
                 match it {
@@ -395,32 +421,42 @@ fn area_rect() -> (i32, i32, i32, i32) {
 }
 
 /// Stacks the cards from the first slot downward inside the area. Cards that no longer fit
-/// (the oldest, at the bottom) are removed. Returns the windows that were dropped.
-fn relayout() -> Vec<HWND> {
+/// (the oldest, at the bottom) are removed; a "+N more" card (always last) keeps its own space.
+/// Returns the cards that were dropped (their windows are already destroyed).
+fn relayout() -> Vec<Card> {
     let (sw, sh) = screen();
     let (ax, ay, _, ah) = area_rect();
     let (moves, evicted) = M.with_borrow_mut(|m| {
+        let mut all = std::mem::take(&mut m.cards);
+        let more = if all.last().is_some_and(|c| matches!(c.body, Body::More(_))) { all.pop() } else { None };
+        let limit = ay + ah - more.as_ref().map_or(0, |c| c.height + s(GAP));
         let mut y = ay;
         let mut moves = Vec::new();
         let mut evicted = Vec::new();
         let mut keep: Vec<Card> = Vec::new();
-        for c in std::mem::take(&mut m.cards) {
+        let mut full = false;
+        for c in all {
             // The first card is always kept, even if the area is smaller than one card.
-            if y + c.height <= ay + ah || keep.is_empty() {
+            if !full && (y + c.height <= limit || keep.is_empty()) {
                 moves.push((c.hwnd, ax, y, c.width, c.height, c.temp_hidden));
                 y += c.height + s(GAP);
                 keep.push(c);
             } else {
-                evicted.push(c.hwnd);
+                full = true; // everything below a card that didn't fit goes too
+                evicted.push(c);
             }
+        }
+        if let Some(c) = more {
+            moves.push((c.hwnd, ax, y, c.width, c.height, c.temp_hidden));
+            keep.push(c);
         }
         m.cards = keep;
         (moves, evicted)
     });
     unsafe {
-        for h in &evicted {
-            let _ = KillTimer(Some(*h), TIMER_TICK);
-            let _ = DestroyWindow(*h);
+        for c in &evicted {
+            let _ = KillTimer(Some(c.hwnd), TIMER_TICK);
+            let _ = DestroyWindow(c.hwnd);
         }
         for (hwnd, x, y, w, h, temp_hidden) in moves {
             let x = x.clamp(0, (sw - w).max(0));
@@ -432,13 +468,126 @@ fn relayout() -> Vec<HWND> {
     evicted
 }
 
-fn close_card(hwnd: HWND) {
-    M.with_borrow_mut(|m| m.cards.retain(|c| c.hwnd != hwnd));
+fn destroy(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_TICK);
         let _ = DestroyWindow(hwnd);
     }
+}
+
+fn close_card(hwnd: HWND) {
+    M.with_borrow_mut(|m| {
+        // Closing the "+N more" card forgets the words behind it.
+        if m.cards.iter().any(|c| c.hwnd == hwnd && matches!(c.body, Body::More(_))) {
+            m.pending.clear();
+        }
+        m.cards.retain(|c| c.hwnd != hwnd);
+    });
+    destroy(hwnd);
     relayout();
+}
+
+/// Removes every card whose body matches.
+fn remove_where(pred: impl Fn(&Body) -> bool) {
+    let gone: Vec<HWND> = M.with_borrow_mut(|m| {
+        let (gone, keep): (Vec<Card>, Vec<Card>) = std::mem::take(&mut m.cards).into_iter().partition(|c| pred(&c.body));
+        m.cards = keep;
+        gone.into_iter().map(|c| c.hwnd).collect()
+    });
+    for h in gone {
+        destroy(h);
+    }
+}
+
+fn word_entry(c: &Card) -> Option<Entry> {
+    match &c.body {
+        Body::Word(e) => Some(e.clone()),
+        _ => None,
+    }
+}
+
+/// One card per word. They take the first slots; older cards move down. Words that don't fit
+/// are kept behind a "+N more" card.
+fn show_entries_impl(entries: Vec<Entry>) {
+    remove_where(|b| matches!(b, Body::Status(_) | Body::More(_)));
+    M.with_borrow_mut(|m| m.pending.clear());
+
+    // A word that is already showing isn't added twice: its old card is dropped and the word
+    // is re-added at the first slot (fresh timer, current view count).
+    remove_where(|b| matches!(b, Body::Word(e) if entries.iter().any(|n| n.key == e.key || n.word == e.word)));
+
+    let new: Vec<Card> = entries.into_iter().filter_map(|e| create_card(Body::Word(e))).collect();
+    let new_hwnds: Vec<HWND> = new.iter().map(|c| c.hwnd).collect();
+    M.with_borrow_mut(|m| {
+        for (i, c) in new.into_iter().enumerate() {
+            m.cards.insert(i, c);
+        }
+    });
+    let mut pending: Vec<Entry> =
+        relayout().iter().filter(|c| new_hwnds.contains(&c.hwnd)).filter_map(word_entry).collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    // Some of this batch didn't fit: add the "+N more" card, which takes its own space (this can
+    // push out one more word, which then goes first in the queue).
+    let Some(more) = create_card(Body::More(pending.len())) else { return };
+    let more_hwnd = more.hwnd;
+    M.with_borrow_mut(|m| m.cards.push(more));
+    let mut first: Vec<Entry> =
+        relayout().iter().filter(|c| new_hwnds.contains(&c.hwnd)).filter_map(word_entry).collect();
+    first.append(&mut pending);
+    let n = first.len();
+    with_card(more_hwnd, |c| c.body = Body::More(n));
+    unsafe {
+        let _ = InvalidateRect(Some(more_hwnd), None, false);
+    }
+    M.with_borrow_mut(|m| m.pending = first);
+}
+
+/// The "+N more" card was clicked: replace the cards with the words that didn't fit.
+fn show_more() {
+    let pending = M.with_borrow_mut(|m| std::mem::take(&mut m.pending));
+    remove_where(|b| matches!(b, Body::Word(_) | Body::More(_) | Body::Status(_)));
+    if !pending.is_empty() {
+        show_entries_impl(pending);
+    }
+}
+
+fn create_card(body: Body) -> Option<Card> {
+    let (_, _, width, _) = area_rect();
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("GameTranslatorCard"),
+            PCWSTR::null(),
+            WS_POPUP,
+            0, 0, width, 50,
+            None, None, Some(hinst.into()), None,
+        )
+        .ok()?;
+        let hdc = GetDC(Some(hwnd));
+        let fonts = Fonts::new();
+        let laid = layout(hdc, &fonts, &body, width);
+        ReleaseDC(Some(hwnd), hdc);
+        set_alpha(hwnd, FULL_ALPHA);
+        SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
+        Some(Card {
+            hwnd,
+            slow: matches!(body, Body::Sentence { .. }),
+            body,
+            width,
+            height: laid.height,
+            close: laid.close,
+            known: laid.known,
+            hover: None,
+            tracking: false,
+            active_since: Instant::now(),
+            alpha: FULL_ALPHA,
+            temp_hidden: false,
+        })
+    }
 }
 
 // ---------------------------------------------------------------- window procedure
@@ -447,6 +596,8 @@ fn hit(card: &Card, x: i32, y: i32) -> Option<Btn> {
     let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     if inside(&card.close) {
         Some(Btn::Close)
+    } else if matches!(card.body, Body::More(_)) {
+        Some(Btn::More) // the whole card is the button
     } else if matches!(card.body, Body::Word(_)) && inside(&card.known) {
         Some(Btn::Known)
     } else {
@@ -484,13 +635,14 @@ unsafe fn tick(hwnd: HWND) {
                 c.active_since = Instant::now();
             }
             let el = c.active_since.elapsed().as_millis();
-            if el >= GONE_MS {
+            let (hold, gone) = if c.slow { (SLOW_HOLD_MS, SLOW_GONE_MS) } else { (HOLD_MS, GONE_MS) };
+            if el >= gone {
                 return Next::Gone;
             }
-            let a = if el < HOLD_MS {
+            let a = if el < hold {
                 FULL_ALPHA
-            } else if el < HOLD_MS + FADE_MS {
-                let t = (el - HOLD_MS) as f32 / FADE_MS as f32;
+            } else if el < hold + FADE_MS {
+                let t = (el - hold) as f32 / FADE_MS as f32;
                 (FULL_ALPHA as f32 + (DIM_ALPHA as f32 - FULL_ALPHA as f32) * t) as u8
             } else {
                 DIM_ALPHA
@@ -573,7 +725,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     hit(c, x, y).map(|b| {
                         let who = match &c.body {
                             Body::Word(e) => Some((e.key.clone(), e.word.clone())),
-                            Body::Status(_) => None,
+                            _ => None,
                         };
                         (b, who)
                     })
@@ -581,6 +733,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 .flatten();
                 match clicked {
                     Some((Btn::Close, _)) => close_card(hwnd),
+                    Some((Btn::More, _)) => show_more(),
                     Some((Btn::Known, Some((key, display)))) => {
                         M.with_borrow_mut(|m| m.actions.push(Action::Known { key, display }));
                         close_card(hwnd);
@@ -630,13 +783,8 @@ impl Overlay {
     }
 
     pub fn clear_all(&self) {
-        let hs: Vec<HWND> = M.with_borrow_mut(|m| std::mem::take(&mut m.cards).into_iter().map(|c| c.hwnd).collect());
-        unsafe {
-            for h in hs {
-                let _ = KillTimer(Some(h), TIMER_TICK);
-                let _ = DestroyWindow(h);
-            }
-        }
+        M.with_borrow_mut(|m| m.pending.clear());
+        remove_where(|_| true);
     }
 
     /// Actions from the card buttons (e.g. "mark as known") for the main loop to carry out.
@@ -678,58 +826,10 @@ impl Overlay {
         }
     }
 
-    fn remove_status_cards(&self) {
-        let hs: Vec<HWND> =
-            M.with_borrow(|m| m.cards.iter().filter(|c| matches!(c.body, Body::Status(_))).map(|c| c.hwnd).collect());
-        for h in hs {
-            M.with_borrow_mut(|m| m.cards.retain(|c| c.hwnd != h));
-            unsafe {
-                let _ = KillTimer(Some(h), TIMER_TICK);
-                let _ = DestroyWindow(h);
-            }
-        }
-    }
-
-    fn create_card(&self, body: Body) -> Option<Card> {
-        let (_, _, width, _) = area_rect();
-        unsafe {
-            let hinst = GetModuleHandleW(None).ok()?;
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("GameTranslatorCard"),
-                PCWSTR::null(),
-                WS_POPUP,
-                0, 0, width, 50,
-                None, None, Some(hinst.into()), None,
-            )
-            .ok()?;
-            let hdc = GetDC(Some(hwnd));
-            let fonts = Fonts::new();
-            let laid = layout(hdc, &fonts, &body, width, 0);
-            ReleaseDC(Some(hwnd), hdc);
-            set_alpha(hwnd, FULL_ALPHA);
-            SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
-            Some(Card {
-                hwnd,
-                body,
-                more: 0,
-                width,
-                height: laid.height,
-                close: laid.close,
-                known: laid.known,
-                hover: None,
-                tracking: false,
-                active_since: Instant::now(),
-                alpha: FULL_ALPHA,
-                temp_hidden: false,
-            })
-        }
-    }
-
     /// A small message card ("Translating…", errors) in the first slot.
     pub fn show_status(&self, text: &str) {
-        self.remove_status_cards();
-        if let Some(card) = self.create_card(Body::Status(text.to_string())) {
+        remove_where(|b| matches!(b, Body::Status(_)));
+        if let Some(card) = create_card(Body::Status(text.to_string())) {
             M.with_borrow_mut(|m| m.cards.insert(0, card));
             relayout();
         }
@@ -741,43 +841,15 @@ impl Overlay {
             self.show_status("No uncommon words found");
             return;
         }
-        self.remove_status_cards();
+        show_entries_impl(entries);
+    }
 
-        // A word that is already showing isn't added twice: its old card is dropped and the word
-        // is re-added at the first slot (fresh timer, current view count).
-        let dup: Vec<HWND> = M.with_borrow(|m| {
-            m.cards
-                .iter()
-                .filter(|c| matches!(&c.body, Body::Word(e) if entries.iter().any(|n| n.key == e.key || n.word == e.word)))
-                .map(|c| c.hwnd)
-                .collect()
-        });
-        for h in dup {
-            M.with_borrow_mut(|m| m.cards.retain(|c| c.hwnd != h));
-            unsafe {
-                let _ = KillTimer(Some(h), TIMER_TICK);
-                let _ = DestroyWindow(h);
-            }
-        }
-
-        let new: Vec<Card> = entries.into_iter().filter_map(|e| self.create_card(Body::Word(e))).collect();
-        let new_hwnds: Vec<HWND> = new.iter().map(|c| c.hwnd).collect();
-        M.with_borrow_mut(|m| {
-            for (i, c) in new.into_iter().enumerate() {
-                m.cards.insert(i, c);
-            }
-        });
-        let evicted = relayout();
-
-        // Some of this batch didn't fit: say so on the last card that did.
-        let dropped = new_hwnds.iter().filter(|h| evicted.contains(h)).count();
-        if dropped > 0 {
-            if let Some(last) = new_hwnds.iter().rev().find(|h| !evicted.contains(h)) {
-                with_card(*last, |c| c.more = dropped);
-                unsafe {
-                    let _ = InvalidateRect(Some(*last), None, false);
-                }
-            }
+    /// A translated sentence in the first slot.
+    pub fn show_sentence(&self, original: &str, thai: &str) {
+        remove_where(|b| matches!(b, Body::Status(_)));
+        if let Some(card) = create_card(Body::Sentence { original: original.to_string(), thai: thai.to_string() }) {
+            M.with_borrow_mut(|m| m.cards.insert(0, card));
+            relayout();
         }
     }
 }
